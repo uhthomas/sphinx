@@ -1,0 +1,24 @@
+services:
+  envoy:
+    image: envoyproxy/envoy:distroless-v1.33.2
+    volumes:
+      - ./examples/envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro
+    ports:
+      - "8080:8080"  # Listener port
+      - "9901:9901"  # Admin port
+
+  whoami:
+    image: traefik/whoami:latest
+    environment:
+      - WHOAMI_PORT_NUMBER=8081
+    ports:
+      - "8081:8081"
+
+  sphinx:
+    build: .
+    volumes:
+      - ./key.der:/var/sphinx/key.der:ro
+    environment:
+      - SPHINX_PRIVATE_KEY_FILE=/var/sphinx/key.der
+    ports:
+      - "3000:3000"

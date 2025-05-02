@@ -1,0 +1,207 @@
+admin:
+  access_log:
+    - name: envoy.access_loggers.stdout
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+  address:
+    socket_address:
+      address: "::"
+      port_value: 9901
+      ipv4_compat: true
+
+overload_manager:
+  resource_monitors:
+    - name: envoy.resource_monitors.global_downstream_max_connections
+      typed_config:
+        "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+        max_active_downstream_connections: 4096
+
+static_resources:
+  listeners:
+    - name: listener_http
+      address:
+        socket_address:
+          address: "::"
+          port_value: 8080
+          ipv4_compat: true
+      filter_chains:
+        - filters:
+            # HTTP connection manager with JWT validation filter configured first
+            - name: envoy.filters.network.http_connection_manager
+              typed_config:
+                "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
+                stat_prefix: ingress_http
+                route_config:
+                  name: local_route
+                  virtual_hosts:
+                    - name: backend
+                      domains:
+                        - "*"
+                      routes:
+                        - match:
+                            prefix: "/"
+                            # dynamic_metadata:
+                            #   # - filter: envoy.filters.http.jwt_authn
+                            #   #   path:
+                            #   #     - key: payload
+                            #   #     - key: iss
+                            #   #   value:
+                            #   #     null_match: {}
+                            #   - filter: envoy.filters.http.jwt_authn
+                            #     path:
+                            #       - key: jwt_failed_status
+                            #       - key: code
+                            #     value:
+                            #       present_match: true
+                            #       # null_match: {}
+                            # # invert: true
+                          route:
+                            cluster: sphinx_backend
+                            timeout: 135s
+                        - match:
+                            prefix: "/"
+                          route:
+                            cluster: http_backend
+                            timeout: 135s
+                            retry_policy:
+                              retry_on: 5xx
+                              num_retries: 2
+                              per_try_timeout: 45s
+                        # Fallback route: when the token is missing or invalid
+                        # - match:
+                        #     prefix: "/"
+                        #   route:
+                        #     cluster: sphinx_backend
+                        #     timeout: 135s
+                http_filters:
+                  - name: envoy.filters.http.jwt_authn
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication
+                      providers:
+                        sphinx:
+                          issuer: "https://sphinx.6f.io"
+                          audiences:
+                            - "https://sphinx.6f.io"
+                          subjects:
+                            exact: "token"
+                          require_expiration: true
+                          remote_jwks:
+                            http_uri:
+                              uri: "http://sphinx/.well-known/jwks.json"
+                              cluster: sphinx_backend
+                              timeout: 5s
+                            async_fetch:
+                              fast_listener: true
+                          forward: false
+                          from_cookies:
+                            - sphinx_token
+                          # payload_in_metadata: payload
+                          failed_status_in_metadata: jwt_failed_status
+                      rules:
+                        - match:
+                            prefix: "/"
+                          requires:
+                            # provider_name: sphinx
+                            requires_any:
+                              requirements:
+                                - provider_name: sphinx
+                                - allow_missing_or_failed: {}
+                  - name: envoy.lua
+                    typed_config:
+                      "@type": "type.googleapis.com/envoy.extensions.filters.http.lua.v3.Lua"
+                      inlineCode: |
+                        function dump(o)
+                          if type(o) == 'table' then
+                              local s = '{ '
+                              for k,v in pairs(o) do
+                                if type(k) ~= 'number' then k = '"'..k..'"' end
+                                s = s .. '['..k..'] = ' .. dump(v) .. ','
+                              end
+                              return s .. '} '
+                          else
+                              return tostring(o)
+                          end
+                        end
+
+                        function envoy_on_request(request_handle)
+                          local meta = request_handle:streamInfo():dynamicMetadata():get("envoy.filters.http.jwt_authn")
+                          request_handle:logInfo(dump(meta))
+
+                          request_handle:clearRouteCache()
+                        end
+                  # Router filter should be last.
+                  - name: envoy.filters.http.router
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.filters.http.router.v3.Router
+                access_log:
+                  - name: envoy.access_loggers.stdout
+                    typed_config:
+                      "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StdoutAccessLog
+  clusters:
+    - name: http_backend
+      type: STRICT_DNS
+      lb_policy: LEAST_REQUEST
+      connect_timeout: 0.25s
+      load_assignment:
+        cluster_name: http_backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: whoami
+                      port_value: 8081
+      health_checks:
+        - timeout: 1s
+          interval: 5s
+          unhealthy_threshold: 3
+          healthy_threshold: 1
+          http_health_check:
+            path: /-/readiness
+      circuit_breakers:
+        thresholds:
+          - priority: DEFAULT
+            max_connections: 4096
+            max_pending_requests: 4096
+            max_requests: 4096
+            max_retries: 4096
+            retry_budget: {}
+      outlier_detection:
+        consecutive_5xx: 3
+        interval: 1s
+        base_ejection_time: 5s
+        max_ejection_percent: 50
+
+    - name: sphinx_backend
+      type: STRICT_DNS
+      lb_policy: LEAST_REQUEST
+      connect_timeout: 0.25s
+      load_assignment:
+        cluster_name: sphinx_backend
+        endpoints:
+          - lb_endpoints:
+              - endpoint:
+                  address:
+                    socket_address:
+                      address: sphinx
+                      port_value: 3000
+      health_checks:
+        - timeout: 1s
+          interval: 5s
+          unhealthy_threshold: 3
+          healthy_threshold: 1
+          http_health_check:
+            path: /-/readiness
+      circuit_breakers:
+        thresholds:
+          - priority: DEFAULT
+            max_connections: 4096
+            max_pending_requests: 4096
+            max_requests: 4096
+            max_retries: 4096
+            retry_budget: {}
+      outlier_detection:
+        consecutive_5xx: 3
+        interval: 1s
+        base_ejection_time: 5s
+        max_ejection_percent: 50
